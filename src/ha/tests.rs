@@ -437,6 +437,16 @@ fn talks_to_a_home_assistant_from_login_to_live_updates() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(state().as_deref(), Some("on"));
+
+        // A key's toggle shows the new state before Home Assistant reports it,
+        // and the call still goes out.
+        crate::ha::call_from_key(&shared, "switch.desk", "toggle", "").unwrap();
+        assert_eq!(state().as_deref(), Some("off"));
+        let called = tokio::time::timeout(Duration::from_secs(2), called_rx.recv()).await;
+        assert_eq!(called.expect("the press didn't go out").unwrap()["service"], "toggle");
+        // The server answered "success", so the guess stays until confirmed.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state().as_deref(), Some("off"));
     });
 }
 

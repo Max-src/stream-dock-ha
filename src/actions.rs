@@ -403,7 +403,7 @@ fn media_vk(key: MediaKey) -> Option<u16> {
     })
 }
 
-fn run_one(shared: &Shared, profile: Option<usize>, action: &Action) -> Result<(), String> {
+fn run_one(shared: &Arc<Shared>, profile: Option<usize>, action: &Action) -> Result<(), String> {
     match action {
         Action::Open { target, args } => shell_open(target, args),
         Action::Website { url } => {
@@ -438,7 +438,7 @@ fn run_one(shared: &Shared, profile: Option<usize>, action: &Action) -> Result<(
             shared.touch();
             Ok(())
         }
-        Action::HomeAssistant(binding) => shared.ha.call(&binding.entity, &binding.service, &binding.data),
+        Action::HomeAssistant(binding) => crate::ha::call_from_key(shared, &binding.entity, &binding.service, &binding.data),
         Action::ToggleMiniMonitor => {
             {
                 let mut cfg = lock(&shared.cfg);

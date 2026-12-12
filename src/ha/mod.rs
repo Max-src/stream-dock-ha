@@ -18,6 +18,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 mod dispatch;
+mod guess;
 pub use dispatch::{HaError, Subscription};
 pub mod history;
 pub mod templates;
@@ -361,6 +362,9 @@ pub struct Hub {
     /// as they were, rather than taken over by "unavailable" as it stops and
     /// starts, so keys keep their last look.
     pub entities: Mutex<Entities>,
+    /// Entities showing the state a key press is taking them to, before Home
+    /// Assistant reports it (see guess.rs).
+    pub(crate) guesses: Mutex<BTreeMap<String, guess::Guess>>,
     pub areas: Mutex<Areas>,
     /// Home Assistant itself is running, not only answering: it says
     /// `RUNNING` in `get_config`, or fired `homeassistant_started`.
@@ -377,6 +381,7 @@ impl Default for Hub {
         Hub {
             status: Mutex::new(HaStatus::NotSet),
             entities: Mutex::new(Entities::new()),
+            guesses: Mutex::new(BTreeMap::new()),
             areas: Mutex::new(Areas::new()),
             running: AtomicBool::new(false),
             restarted_at: Mutex::new(None),
@@ -401,6 +406,10 @@ impl Hub {
     /// Asks Home Assistant to run a service on an entity, or on its own
     /// without one.
     pub fn call(&self, entity: &str, service: &str, data: &str) -> Result<(), String> {
+        self.call_then(entity, service, data, Reply::Report)
+    }
+
+    fn call_then(&self, entity: &str, service: &str, data: &str, reply: Reply) -> Result<(), String> {
         if service.trim().is_empty() {
             return Ok(());
         }
@@ -408,7 +417,7 @@ impl Hub {
         if !matches!(*lock(&self.status), HaStatus::Connected(_)) {
             return Err("Home Assistant isn't connected".into());
         }
-        self.dispatch.post(Outgoing::Request(message, Reply::Report)).map_err(|_| "Home Assistant isn't connected".to_string())?;
+        self.dispatch.post(Outgoing::Request(message, reply)).map_err(|_| "Home Assistant isn't connected".to_string())?;
         // It closes the connection without answering; that's expected.
         if service.trim() == crate::model::RESTART_SERVICE {
             *lock(&self.restarted_at) = Some(Instant::now());
@@ -442,6 +451,36 @@ impl Hub {
         *lock(&self.status) = HaStatus::Connected("test".into());
         self.running.store(true, Ordering::SeqCst);
     }
+}
+
+/// A key's service call. For an on/off entity, the key shows where the call
+/// is taking it straight away, rather than once Home Assistant reports it.
+pub fn call_from_key(shared: &Arc<Shared>, entity: &str, service: &str, data: &str) -> Result<(), String> {
+    let id = entity.trim();
+    // What Home Assistant itself knows, not an earlier guess: a toggle acts
+    // on that, so two quick presses show what will really happen.
+    let real = guess::real_state(shared, id).unwrap_or_else(|| lock(&shared.ha.entities).get(id).cloned());
+    let expected = real.as_ref().filter(|_| shared.ha.ready()).and_then(|r| guess::expected(id, service.trim(), r));
+    let Some((real, state)) = real.zip(expected) else {
+        return shared.ha.call(entity, service, data);
+    };
+    if state == real.state {
+        // Already there for Home Assistant: show that, not an older guess.
+        guess::undo(shared, id, None);
+        return shared.ha.call(entity, service, data);
+    }
+    let number = guess::show(shared, id, real, state);
+    let (keeper, owned) = (Arc::downgrade(shared), id.to_string());
+    let reply = Reply::ReportThen(Box::new(move |worked| {
+        if let (false, Some(shared)) = (worked, keeper.upgrade()) {
+            guess::undo(&shared, &owned, Some(number));
+        }
+    }));
+    let sent = shared.ha.call_then(entity, service, data, reply);
+    if sent.is_err() {
+        guess::undo(shared, id, Some(number));
+    }
+    sent
 }
 
 /// Home Assistant said whether it's running. Once it is, the states are
@@ -485,8 +524,12 @@ fn set_status(shared: &Shared, status: HaStatus) {
 
 fn store_states(shared: &Shared, states: &[Value]) {
     let fresh: Entities = states.iter().filter_map(Entity::from_json).collect();
+    let ready = shared.ha.ready();
+    if ready {
+        guess::forget_all(shared);
+    }
     let mut entities = lock(&shared.ha.entities);
-    if shared.ha.ready() {
+    if ready {
         *entities = fresh;
     } else {
         // Starting: only what wasn't known yet, so keys keep their last look.
@@ -505,13 +548,18 @@ fn store_change(shared: &Shared, event: &Value) {
     let entity_id = data.and_then(|d| d.get("entity_id")).and_then(Value::as_str);
     let new_state = data.and_then(|d| d.get("new_state"));
     let (Some(entity_id), Some(new_state)) = (entity_id, new_state) else { return };
-    let mut entities = lock(&shared.ha.entities);
+    let reported = Entity::from_json(new_state);
     // Stopping or starting, entities go "unavailable" one by one: keys keep
     // their last look until Home Assistant runs again.
-    if !shared.ha.ready() && entities.contains_key(entity_id) {
+    if !shared.ha.ready() && lock(&shared.ha.entities).contains_key(entity_id) {
         return;
     }
-    match Entity::from_json(new_state) {
+    // Just after a press, a report that hasn't caught up with it yet.
+    if !guess::report(shared, entity_id, reported.as_ref().map(|(_, e)| e)) {
+        return;
+    }
+    let mut entities = lock(&shared.ha.entities);
+    match reported {
         Some((id, entity)) => {
             entities.insert(id, entity);
         }

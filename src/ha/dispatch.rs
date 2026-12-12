@@ -61,6 +61,8 @@ pub(crate) enum Reply {
     /// Nowhere, unless Home Assistant refused: then the person is told, as
     /// for a key's service call.
     Report,
+    /// As `Report`, then this hears whether the call went through.
+    ReportThen(Box<dyn FnOnce(bool) + Send>),
     /// Nowhere at all.
     Ignore,
 }
@@ -81,6 +83,11 @@ impl Reply {
                 note(&format!("Home Assistant refused an action: {message}"));
                 shared.set_status(refusal_text(&code, &message));
             }
+            (Reply::ReportThen(then), Err(HaError::Refused { code, message })) => {
+                note(&format!("Home Assistant refused an action: {message}"));
+                shared.set_status(refusal_text(&code, &message));
+                then(false);
+            }
             (reply, result) => reply.answer(result),
         }
     }
@@ -92,6 +99,7 @@ impl Reply {
                 let _ = sender.send(result);
             }
             Reply::Then(then) => then(result),
+            Reply::ReportThen(then) => then(result.is_ok()),
             Reply::Report | Reply::Ignore => {}
         }
     }
